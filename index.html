@@ -1690,6 +1690,7 @@
           <div class="card-header"><span class="card-title">✉ Configurar Mensagem</span></div>
           <div class="form-group"><label>Tipo</label>
             <select id="msg-tipo" onchange="previewMensagem()">
+              <option value="cobranca">💰 Lembrete de Pagamento em Aberto</option>
               <option value="reposicao">💧 Lembrete de Reposição</option>
               <option value="sumiu">😢 Faz Tempo que Não Compra</option>
               <option value="aniversario">🎂 Parabéns de Aniversário</option>
@@ -2509,7 +2510,7 @@
 <div class="modal-overlay" id="modal-resumo-wpp">
   <div class="modal" style="max-width:520px">
     <div class="modal-header">
-      <span class="modal-title">📲 Enviar Resumo ao Cliente</span>
+      <span class="modal-title" id="resumo-wpp-titulo">📲 Enviar Resumo ao Cliente</span>
       <button class="modal-close" onclick="closeModal('modal-resumo-wpp')">✕</button>
     </div>
     <div style="font-size:10px;letter-spacing:0.12em;text-transform:uppercase;color:var(--gold-dim);margin-bottom:8px">Edite antes de enviar se quiser</div>
@@ -4360,6 +4361,7 @@ ${itensTexto}
 — Madame M Perfumaria`;
 
   document.getElementById('resumo-wpp-preview').value = msg;
+  const _t=document.getElementById('resumo-wpp-titulo'); if(_t) _t.textContent='📲 Enviar Resumo ao Cliente';
   openModal('modal-resumo-wpp');
 }
 
@@ -4490,6 +4492,7 @@ function renderAReceber(){
         <td style="display:flex;gap:6px">
           <button class="btn btn-outline" onclick="abrirEditarVenda('${v.id}')" style="padding:5px 8px;font-size:11px" title="Editar">✎</button>
           <button class="btn btn-outline" onclick="abrirResumoWpp('${v.id}')" style="padding:5px 10px;font-size:11px;color:#25D366;border-color:rgba(37,211,102,0.3)" title="WhatsApp">📲</button>
+          <button class="btn btn-outline" onclick="abrirLembretePgto('${v.id}')" style="padding:5px 9px;font-size:11px;color:#FFB74D;border-color:rgba(255,183,77,0.35)" title="Lembrete de pagamento">🔔</button>
           <button class="btn btn-gold" onclick="abrirModalRecebimento('${v.id}')" style="padding:5px 12px;font-size:11px">+ Receber</button>
         </td>
       </tr>`).join('')
@@ -5986,6 +5989,8 @@ function exportarHistoricoExcel() {
 //  MENSAGENS WHATSAPP
 // ══════════════════════════════════════════════
 const MSG_TEMPLATES = {
+  cobranca:{ label:'💰 Lembrete de Pagamento em Aberto', desc:'Lista automaticamente as vendas com saldo pendente da cliente',
+    texto:(cli)=>`Olá, ${cli}! 🌹` },
   reposicao:{ label:'💧 Lembrete de Reposição', desc:'Para quem pode estar acabando o produto',
     texto:(cli,prod)=>`Olá, ${cli}! 😊\n\nPassando para lembrar que seu ${prod||'perfume'} deve estar chegando ao fim. ✨\n\nSe quiser garantir antes de acabar, é só chamar! 🌹\n\n— Madame M Perfumaria` },
   sumiu:{ label:'😢 Faz Tempo que Não Compra', desc:'Para reativar clientes',
@@ -6006,11 +6011,70 @@ const MSG_TEMPLATES = {
     texto:(cli)=>`Oi! ${cli} 🖤✨ Foi um prazer te atender!\n\nEspero que você esteja amando seu perfume! 🥰\n\nSe puder, quando usar, posta uma fotinho ou um story no Instagram e marca a gente @madamem.perfumaria. Vou ficar muito feliz em compartilhar! ✨\n\nE obrigada por escolher a Madame M! 🖤` }
 };
 
+// ── Lembrete de pagamento em aberto ──
+function getVendasAbertasCliente(cliId){
+  return STATE.vendas
+    .filter(v=>v.cliId===cliId)
+    .map(v=>{const rec=getSaldoRecebidoVenda(v.id); return {v, rec, pend:(v.valorTotal||v.preco||0)-rec};})
+    .filter(x=>x.pend>0.005)
+    .sort((a,b)=>(a.v.data||'').localeCompare(b.v.data||''));
+}
+
+function gerarMsgCobranca(cliId, vendaIdFallback){
+  const cli = STATE.clientes.find(c=>c.id===cliId);
+  const nome = cli ? cli.nome.split(' ')[0] : 'cliente';
+  let abertas = cliId ? getVendasAbertasCliente(cliId) : [];
+  if(!abertas.length && vendaIdFallback){
+    const v = STATE.vendas.find(x=>x.id===vendaIdFallback);
+    if(v){const rec=getSaldoRecebidoVenda(v.id); const pend=(v.valorTotal||v.preco||0)-rec; if(pend>0.005) abertas=[{v,rec,pend}];}
+  }
+  if(!abertas.length) return null;
+  const dt = d=>d?new Date(d+'T00:00:00').toLocaleDateString('pt-BR'):'—';
+  const blocos = abertas.map(({v,rec,pend})=>{
+    const itens = (v.itens || [{prodNome:v.prodNome, qtd:v.qtd||1, brinde:false}])
+      .filter(i=>!i.brinde).map(i=>`   • ${i.prodNome}${(i.qtd||1)>1?` (×${i.qtd})`:''}`).join('\n');
+    let venc = '';
+    if((v.parcelas||1)>1 && v.vencimentos?.length){
+      const prox = v.vencimentos.filter(Boolean).sort().find(d=>d>=new Date().toISOString().slice(0,10)) || v.vencimentos.filter(Boolean).slice(-1)[0];
+      venc = `\n   📆 Parcelado em ${v.parcelas}x${prox?` · próximo venc.: ${dt(prox)}`:''}`;
+    } else if(v.vencimento){
+      venc = `\n   📆 Vencimento: ${dt(v.vencimento)}`;
+    }
+    const pagoTxt = rec>0.005 ? ` · Pago: ${fmt(rec)}` : '';
+    return `🛍 *Compra de ${dt(v.data)}*\n${itens}\n   Total: ${fmt(v.valorTotal||v.preco||0)}${pagoTxt}${venc}\n   ⏳ *Em aberto: ${fmt(pend)}*`;
+  }).join('\n\n');
+  const total = abertas.reduce((s,x)=>s+x.pend,0);
+  const totalTxt = abertas.length>1 ? `\n\n💰 *Total em aberto: ${fmt(total)}*` : '';
+  return `Olá, ${nome}! 🌹 Tudo bem?
+
+Passando para lembrar, com carinho, ${abertas.length>1?'dos valores em aberto das suas compras':'do valor em aberto da sua compra'} na *Madame M Perfumaria*:
+
+${blocos}${totalTxt}
+
+Se já tiver feito o pagamento, por favor desconsidere esta mensagem e me envie o comprovante para eu dar baixa. 😊
+
+Qualquer dúvida, estou à disposição! ✨
+
+— Madame M Perfumaria`;
+}
+
+function abrirLembretePgto(vendaId){
+  const v = STATE.vendas.find(x=>x.id===vendaId);
+  if(!v) return;
+  const msg = gerarMsgCobranca(v.cliId, vendaId);
+  if(!msg) return toast('Esta venda não tem saldo em aberto','error');
+  _resumoWppVendaId = vendaId;
+  document.getElementById('resumo-wpp-preview').value = msg;
+  const t=document.getElementById('resumo-wpp-titulo'); if(t) t.textContent='🔔 Lembrete de Pagamento';
+  openModal('modal-resumo-wpp');
+}
+
 function renderMensagens() {
   const selCli = document.getElementById('msg-cliente');
   if(selCli) selCli.innerHTML = '<option value="">— Selecione —</option>'
     + [...STATE.clientes].sort((a,b)=>a.nome.localeCompare(b.nome))
-        .map(c=>`<option value="${c.id}">${c.nome}${c.wpp?' ✓':' ⚠'}</option>`).join('');
+        .map(c=>{const ab=getVendasAbertasCliente(c.id).reduce((s,x)=>s+x.pend,0);
+          return `<option value="${c.id}">${c.nome}${c.wpp?' ✓':' ⚠'}${ab>0.005?` — 💰 ${fmt(ab)} em aberto`:''}</option>`;}).join('');
   const selP = document.getElementById('msg-produto-sel');
   if(selP) selP.innerHTML = '<option value="">— Selecione —</option>'
     + [...STATE.produtos].sort((a,b)=>a.nome.localeCompare(b.nome))
@@ -6036,6 +6100,12 @@ function previewMensagem() {
   if(grp) grp.style.display = mostrarProd ? 'block' : 'none';
   const prodId = (document.getElementById('msg-produto-sel')||{value:''}).value;
   const prod = STATE.produtos.find(p=>p.id===prodId);
+  if(tipo==='cobranca'){
+    const prev = document.getElementById('msg-preview');
+    if(!cliId){ prev.value = 'Selecione uma cliente para montar o lembrete com as vendas em aberto.'; return; }
+    prev.value = gerarMsgCobranca(cliId) || `${nome} não tem nenhuma venda com saldo em aberto 🎉`;
+    return;
+  }
   const tmpl = MSG_TEMPLATES[tipo];
   if(tmpl) document.getElementById('msg-preview').value = tmpl.texto(nome, prod?prod.nome:'');
 }
@@ -6045,6 +6115,7 @@ function enviarWhatsAppMsg() {
   const cli = STATE.clientes.find(c=>c.id===cliId);
   if(!cli) return toast('Selecione uma cliente','error');
   if(!cli.wpp) return toast('Cliente sem WhatsApp','error');
+  if(document.getElementById('msg-tipo').value==='cobranca' && !gerarMsgCobranca(cliId)) return toast('Esta cliente não tem saldo em aberto','error');
   const msg = document.getElementById('msg-preview').value.trim();
   const num = cli.wpp.replace(/\D/g,'');
   const numFull = num.startsWith('55')?num:'55'+num;
