@@ -1689,7 +1689,7 @@
         <div class="card">
           <div class="card-header"><span class="card-title">✉ Configurar Mensagem</span></div>
           <div class="form-group"><label>Tipo</label>
-            <select id="msg-tipo" onchange="previewMensagem()">
+            <select id="msg-tipo" onchange="renderMsgClientes();previewMensagem()">
               <option value="cobranca">💰 Lembrete de Pagamento em Aberto</option>
               <option value="reposicao">💧 Lembrete de Reposição</option>
               <option value="sumiu">😢 Faz Tempo que Não Compra</option>
@@ -1703,6 +1703,7 @@
             </select>
           </div>
           <div class="form-group"><label>Cliente</label>
+            <input type="text" id="msg-cliente-busca" placeholder="🔍 Digite o nome para buscar..." autocomplete="off" oninput="renderMsgClientes(true)" style="width:100%;margin-bottom:8px;background:var(--black-soft);border:1px solid var(--gold-border);border-radius:var(--radius);padding:10px 12px;color:var(--text);font-family:inherit;font-size:13px;outline:none">
             <select id="msg-cliente" onchange="previewMensagem()"><option value="">— Selecione —</option></select>
           </div>
           <div class="form-group" id="msg-produto-group" style="display:none"><label>Produto (opcional)</label>
@@ -6040,8 +6041,13 @@ function gerarMsgCobranca(cliId, vendaIdFallback){
     } else if(v.vencimento){
       venc = `\n   📆 Vencimento: ${dt(v.vencimento)}`;
     }
-    const pagoTxt = rec>0.005 ? ` · Pago: ${fmt(rec)}` : '';
-    return `🛍 *Compra de ${dt(v.data)}*\n${itens}\n   Total: ${fmt(v.valorTotal||v.preco||0)}${pagoTxt}${venc}\n   ⏳ *Em aberto: ${fmt(pend)}*`;
+    const pgtos = (STATE.recebimentos||[]).filter(r=>r.vendaId===v.id)
+      .sort((a,b)=>(a.data||'').localeCompare(b.data||''));
+    const pagoTxt = pgtos.length
+      ? '\n' + pgtos.map(r=>`   ✅ Pago: ${fmt(r.valorBruto||0)} em ${dt(r.data)}${r.forma?` (${r.forma})`:''}`).join('\n')
+        + (pgtos.length>1 ? `\n   Total pago: ${fmt(rec)}` : '')
+      : '';
+    return `🛍 *Compra de ${dt(v.data)}*\n${itens}\n   Total da compra: ${fmt(v.valorTotal||v.preco||0)}${pagoTxt}${venc}\n   ⏳ *Em aberto: ${fmt(pend)}*`;
   }).join('\n\n');
   const total = abertas.reduce((s,x)=>s+x.pend,0);
   const totalTxt = abertas.length>1 ? `\n\n💰 *Total em aberto: ${fmt(total)}*` : '';
@@ -6069,19 +6075,37 @@ function abrirLembretePgto(vendaId){
   openModal('modal-resumo-wpp');
 }
 
-function renderMensagens() {
+function _semAcento(t){ return (t||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase(); }
+
+function renderMsgClientes(digitando){
   const selCli = document.getElementById('msg-cliente');
-  if(selCli) selCli.innerHTML = '<option value="">— Selecione —</option>'
-    + [...STATE.clientes].sort((a,b)=>a.nome.localeCompare(b.nome))
-        .map(c=>{const ab=getVendasAbertasCliente(c.id).reduce((s,x)=>s+x.pend,0);
-          return `<option value="${c.id}">${c.nome}${c.wpp?' ✓':' ⚠'}${ab>0.005?` — 💰 ${fmt(ab)} em aberto`:''}</option>`;}).join('');
+  if(!selCli) return;
+  const atual = selCli.value;
+  const termo = _semAcento((document.getElementById('msg-cliente-busca')||{value:''}).value.trim());
+  const soDevedoras = (document.getElementById('msg-tipo')||{value:''}).value==='cobranca';
+  const lista = [...STATE.clientes]
+    .map(c=>({c, ab:getVendasAbertasCliente(c.id).reduce((s,x)=>s+x.pend,0)}))
+    .filter(({c,ab})=>(!soDevedoras || ab>0.005) && (!termo || _semAcento(c.nome).includes(termo)))
+    .sort((a,b)=>a.c.nome.localeCompare(b.c.nome));
+  const cab = lista.length
+    ? `— Selecione (${lista.length} ${soDevedoras?'com saldo em aberto':'cliente(s)'}) —`
+    : (termo ? '— Nenhuma cliente encontrada —' : (soDevedoras ? '— Nenhuma cliente com saldo em aberto 🎉 —' : '— Selecione —'));
+  selCli.innerHTML = `<option value="">${cab}</option>`
+    + lista.map(({c,ab})=>`<option value="${c.id}">${c.nome}${c.wpp?' ✓':' ⚠'}${ab>0.005?` — 💰 ${fmt(ab)} em aberto`:''}</option>`).join('');
+  if(lista.some(x=>x.c.id===atual)) selCli.value = atual;
+  else if(digitando && lista.length===1) selCli.value = lista[0].c.id;
+  if(digitando) previewMensagem();
+}
+
+function renderMensagens() {
+  renderMsgClientes();
   const selP = document.getElementById('msg-produto-sel');
   if(selP) selP.innerHTML = '<option value="">— Selecione —</option>'
     + [...STATE.produtos].sort((a,b)=>a.nome.localeCompare(b.nome))
         .map(p=>`<option value="${p.id}">${p.nome} — ${p.marca}</option>`).join('');
   const lista = document.getElementById('msg-templates-lista');
   if(lista) lista.innerHTML = Object.entries(MSG_TEMPLATES).map(([k,t])=>`
-    <div onclick="document.getElementById('msg-tipo').value='${k}';previewMensagem()"
+    <div onclick="document.getElementById('msg-tipo').value='${k}';renderMsgClientes();previewMensagem()"
       style="padding:12px 14px;background:var(--black-hover);border-radius:var(--radius);border-left:2px solid var(--gold-border);cursor:pointer;transition:var(--transition)"
       onmouseover="this.style.borderLeftColor='var(--gold)'" onmouseout="this.style.borderLeftColor='var(--gold-border)'">
       <div style="font-size:13px;font-weight:500;margin-bottom:2px">${t.label}</div>
