@@ -62,6 +62,7 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:16px;cursor:pointer}
 </header>
 <div class="bar" id="bar">
   <button id="reload">↻ Recarregar estoque</button>
+  <button id="prepTudo">✂ Recortar fotos novas</button>
   <span id="tabs"></span>
   <button class="pri" id="gerar">Gerar prévias da faixa</button>
   <button id="zipFaixa">Baixar faixa (ZIP)</button>
@@ -301,10 +302,95 @@ async function base(ctx, f) {
   ctx.drawImage(await loadImg(ASSET.bg), 0, 0, W, H);
   centerText(ctx, 'Presente até R$' + f, 412, '78px "Great Vibes"', goldFill(ctx, 412, 70), 24);
 }
+/* ---------- Recorte de fundo (IA no navegador, guardado no Supabase) ---------- */
+const recortes = {};
+let bgLib = null;
+const nomeRecorte = p => 'recortes/' + decodeURIComponent(p.foto.split('/').pop().split('?')[0]).replace(/\.[a-z0-9]+$/i, '') + '.png';
+async function carregaLib() {
+  if (bgLib) return bgLib;
+  status('Carregando a ferramenta de recorte (só na primeira vez, pode levar 1 minuto)…');
+  try { bgLib = await import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.4.5/+esm'); }
+  catch (e) { bgLib = await import('https://esm.sh/@imgly/background-removal@1.4.5'); }
+  return bgLib;
+}
+async function limpaECorta(blob) {
+  const im = await createImageBitmap(blob);
+  const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+  const x = c.getContext('2d'); x.drawImage(im, 0, 0);
+  const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
+  let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+  for (let y = 0; y < c.height; y++) for (let xx = 0; xx < c.width; xx++) {
+    const i = (y * c.width + xx) * 4 + 3;
+    if (a[i] < 28) a[i] = 0; else { if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  if (x1 < 0) throw new Error('recorte vazio');
+  x.putImageData(d, 0, 0);
+  const o = document.createElement('canvas'); o.width = x1 - x0 + 1; o.height = y1 - y0 + 1;
+  o.getContext('2d').drawImage(c, x0, y0, o.width, o.height, 0, 0, o.width, o.height);
+  return toBlob(o, 'image/png');
+}
+async function recorte(p, gerarSeFaltar = true) {
+  if (p.id in recortes) return recortes[p.id];
+  const nome = nomeRecorte(p);
+  try { recortes[p.id] = await loadImg(SB + '/storage/v1/object/public/produtos/' + nome.split('/').map(encodeURIComponent).join('/'), true); return recortes[p.id]; } catch (e) { delete imgCache[SB + '/storage/v1/object/public/produtos/' + nome.split('/').map(encodeURIComponent).join('/')]; }
+  if (!gerarSeFaltar) return null;
+  try {
+    const lib = await carregaLib();
+    const bruto = await lib.removeBackground(p.foto, { model: 'medium', output: { format: 'image/png' } });
+    const png = await limpaECorta(bruto);
+    fetch(SB + '/storage/v1/object/produtos/' + nome.split('/').map(encodeURIComponent).join('/'), {
+      method: 'POST', headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'x-upsert': 'true', 'Content-Type': 'image/png' }, body: png
+    }).catch(() => {});
+    recortes[p.id] = await loadImg(URL.createObjectURL(png));
+  } catch (e) { console.warn('recorte falhou', p.nomeOrig, e); recortes[p.id] = null; }
+  return recortes[p.id];
+}
+async function prepararRecortes(ps) {
+  const uniq = [...new Map(ps.map(p => [p.id, p])).values()];
+  for (let i = 0; i < uniq.length; i++) {
+    status(`Recortando o fundo das fotos: ${i + 1} de ${uniq.length} (cada foto só é recortada uma vez)…`);
+    await recorte(uniq[i]);
+  }
+}
+const produtosDe = list => list.flatMap(s => s.tipo === 'prod' ? [s.p] : s.tipo === 'kit' ? s.k.ps : []);
+function brilho(ctx, cx, cy, r) {
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  g.addColorStop(0, 'rgba(214,160,85,.42)'); g.addColorStop(.45, 'rgba(178,125,63,.18)'); g.addColorStop(1, 'rgba(178,125,63,0)');
+  ctx.save(); ctx.fillStyle = g; ctx.fillRect(cx - r, cy - r, r * 2, r * 2); ctx.restore();
+}
+function pedestal(ctx, cx, y, w) {
+  ctx.save();
+  const g = ctx.createRadialGradient(cx, y, 0, cx, y, w * 0.62);
+  g.addColorStop(0, 'rgba(244,225,195,.55)'); g.addColorStop(.5, 'rgba(178,125,63,.25)'); g.addColorStop(1, 'rgba(178,125,63,0)');
+  ctx.translate(cx, y); ctx.scale(1, 0.16); ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, w * 0.62, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.save(); ctx.strokeStyle = 'rgba(236,200,140,.75)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(cx, y, w * 0.5, w * 0.06, 0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+}
+/* desenha 1 a 3 produtos recortados, apoiados na mesma linha de base */
+function produtosSoltos(ctx, imgs, box) {
+  const { x, y, w, h } = box, gap = imgs.length > 1 ? -18 : 0;
+  let sizes = imgs.map(im => { const s = Math.min((h * (imgs.length > 2 ? 0.86 : 1)) / im.height, (w / imgs.length * 1.15) / im.width); return [im.width * s, im.height * s]; });
+  let total = sizes.reduce((s, [a]) => s + a, 0) + gap * (imgs.length - 1);
+  if (total > w) { const k = w / total; sizes = sizes.map(([a, b]) => [a * k, b * k]); total = w; }
+  const base = y + h, cx = x + w / 2, alto = Math.max(...sizes.map(s => s[1]));
+  brilho(ctx, cx, base - alto * 0.5, Math.max(total, alto) * 0.75);
+  pedestal(ctx, cx, base, total + 120);
+  const ordem = imgs.map((im, i) => i);
+  if (imgs.length === 3) ordem.splice(0, 3, 0, 2, 1);
+  const xs = []; let cur = cx - total / 2;
+  sizes.forEach(([a], i) => { xs.push(cur); cur += a + gap; });
+  ordem.forEach(i => {
+    const [a, b] = sizes[i];
+    ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 40; ctx.shadowOffsetY = 18;
+    ctx.drawImage(imgs[i], xs[i], base - b, a, b); ctx.restore();
+  });
+}
 async function desenhaProduto(ctx, p, f) {
   await base(ctx, f);
-  cardFrame(ctx, 180, 470, 720, 720);
-  await drawPhoto(ctx, p.foto, 220, 510, 640, 640);
+  const rec = await recorte(p, false);
+  if (rec) produtosSoltos(ctx, [rec], { x: 170, y: 470, w: 740, h: 700 });
+  else { cardFrame(ctx, 180, 470, 720, 720); await drawPhoto(ctx, p.foto, 220, 510, 640, 640); }
   const nameFont = '600 58px "Cormorant Garamond"';
   const lines = wrap(ctx, nomeDe(p), nameFont, 900, 2);
   let y = 1282;
@@ -323,9 +409,11 @@ function strike(ctx, txt, y) {
 }
 async function desenhaKit(ctx, k, f) {
   await base(ctx, f);
-  cardFrame(ctx, 150, 470, 780, 720);
+  const recs = [];
+  for (const p of k.ps) recs.push(await recorte(p, false));
   const n = k.ps.length;
-  if (n === 2) {
+  if (recs.every(Boolean)) produtosSoltos(ctx, recs, { x: 130, y: 470, w: 820, h: 700 });
+  else if ((cardFrame(ctx, 150, 470, 780, 720), n === 2)) {
     await drawPhoto(ctx, k.ps[0].foto, 185, 580, 340, 500);
     await drawPhoto(ctx, k.ps[1].foto, 555, 580, 340, 500);
     centerText(ctx, '+', 860, '700 64px Cinzel', '#b27d3f');
@@ -378,6 +466,7 @@ async function gerarPrevias() {
   const box = $('#prev'); box.innerHTML = '';
   geradas.forEach(g => URL.revokeObjectURL(g.url)); geradas = [];
   const list = storiesDaFaixa(f);
+  await prepararRecortes(produtosDe(list));
   for (let i = 0; i < list.length; i++) {
     status(`Desenhando ${i + 1} de ${list.length}…`);
     const c = await renderStory(list[i], f);
@@ -399,6 +488,7 @@ async function baixarZip(faixas) {
   const zip = new JSZip(); let total = 0;
   for (const f of faixas) {
     const list = storiesDaFaixa(f); const pasta = faixas.length > 1 ? zip.folder(`Ate R${f}`) : zip;
+    await prepararRecortes(produtosDe(list));
     for (let i = 0; i < list.length; i++) {
       status(`Gerando até R$${f}: ${i + 1} de ${list.length}…`);
       const c = await renderStory(list[i], f);
@@ -426,6 +516,7 @@ document.addEventListener('click', e => {
   else if (t.id === 'zipFaixa') baixarZip([faixaAtual]).catch(erro);
   else if (t.id === 'zipTudo') baixarZip(FAIXAS).catch(erro);
   else if (t.id === 'reload') init();
+  else if (t.id === 'prepTudo') prepararRecortes(produtos).then(() => status('Fotos recortadas — pode gerar as prévias')).catch(erro);
   else if (t.dataset.share) { const s = t.dataset.share; compartilhar(s === 'all' ? geradas.map(g => g.file) : [geradas[+s].file]); }
   else if (t.id === 'addKit') {
     const ids = ['#k1', '#k2', '#k3'].map(s => $(s).value).filter(Boolean);
