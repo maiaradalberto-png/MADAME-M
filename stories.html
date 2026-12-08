@@ -235,7 +235,9 @@ function renderFaixa() {
       <select id="k1"><option value="">Produto 1</option>${opts}</select>
       <select id="k2"><option value="">Produto 2</option>${opts}</select>
       <select id="k3"><option value="">Produto 3 (opcional)</option>${opts}</select>
+      <input type="number" id="kpreco" step="0.01" min="1" placeholder="Preço do kit (opcional)" style="font:500 16px 'Cormorant Garamond',serif;background:#0f0a06;color:var(--champ);border:1px solid var(--line);border-radius:6px;padding:8px;width:190px">
       <button id="addKit">Adicionar kit</button>
+      <span class="small" id="kinfo" style="width:100%"></span>
     </div>
     <h2>Prévia dos stories</h2>
     <p class="note">Ordem de postagem: capa, produtos avulsos, kits.</p>
@@ -523,9 +525,17 @@ document.addEventListener('click', e => {
     const uniq = [...new Set(ids)];
     if (uniq.length < 2) { status('Escolha pelo menos 2 produtos diferentes'); return; }
     const k = kitObj(uniq, { manual: true });
-    if (!faixaDe(k.preco)) { status(`Esse kit soma ${brl(k.soma)} — acima de R$200`); return; }
-    saved.kits[k.key] = { ...(saved.kits[k.key] || {}), manual: true }; persist();
-    montarKits(); faixaAtual = faixaDe(k.preco); renderFaixa(); status('Kit adicionado na faixa até R$' + faixaAtual);
+    const digitado = Math.round(parseFloat($('#kpreco').value) * 100) / 100;
+    const info = t => { $('#kinfo').textContent = t; status(t); };
+    const margemTxt = v => k.custo ? ` (margem de ${Math.round((v - k.custo) / v * 100)}%)` : '';
+    if (!(digitado > 0) && !faixaDe(k.preco)) {
+      $('#kpreco').value = '199.90';
+      info(`A soma é ${brl(k.soma)}, acima de R$200. Coloquei R$199,90 como preço do kit${margemTxt(199.9)} — ajuste se quiser e toque em “Adicionar kit” de novo.`);
+      return;
+    }
+    if (digitado > 0 && !faixaDe(digitado)) { info('O preço do kit precisa ser até R$200,00 para entrar numa das faixas.'); return; }
+    saved.kits[k.key] = { ...(saved.kits[k.key] || {}), manual: true, ...(digitado > 0 ? { preco: digitado } : {}) }; persist();
+    montarKits(); faixaAtual = faixaDe(digitado > 0 ? digitado : k.preco); renderFaixa(); status('Kit adicionado na faixa até R$' + faixaAtual);
   } else if (t.dataset.kdel) { delete saved.kits[t.dataset.kdel]; persist(); montarKits(); renderFaixa(); }
 });
 document.addEventListener('change', e => {
@@ -536,6 +546,7 @@ document.addEventListener('change', e => {
   else if (d.ktit) { saved.kits[d.ktit] = { ...(saved.kits[d.ktit] || {}), titulo: t.value.trim() }; persist(); }
   else if (d.kpre) {
     const v = Math.round(parseFloat(t.value) * 100) / 100; if (!(v > 0)) return;
+    if (!faixaDe(v)) { status('O preço do kit precisa ser até R$200,00'); t.value = (saved.kits[d.kpre]?.preco ?? kitObj(d.kpre.split('+')).preco).toFixed(2); return; }
     saved.kits[d.kpre] = { ...(saved.kits[d.kpre] || {}), preco: v }; persist();
     const antes = faixaAtual; montarKits(); renderFaixa();
     const nf = faixaDe(v); if (nf && nf !== antes) status(`Kit movido para a faixa até R$${nf}`);
