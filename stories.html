@@ -39,6 +39,7 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:16px;cursor:pointer}
 .prev{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
 .prev img{width:100%;height:auto;border-radius:8px;border:1px solid var(--line);display:block}
 .prev figure{margin:0;display:flex;flex-direction:column;gap:6px}
+.btns{display:flex;gap:6px}.btns button{flex:1;padding:8px 6px}
 .todas{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 @media(max-width:600px){
   header{padding:16px 14px 8px}h1{font-size:22px}
@@ -83,7 +84,7 @@ const STOP = new Set('body splash mist hidratante corporal creme perfume miniatu
 
 let produtos = [], byId = {}, faixaAtual = 100, saved = {};
 try { saved = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (e) { saved = {}; }
-saved.nomes ||= {}; saved.off ||= {}; saved.kits ||= {}; saved.kitsOff ||= {};
+saved.nomes ||= {}; saved.off ||= {}; saved.semRec ||= {}; saved.kits ||= {}; saved.kitsOff ||= {};
 const persist = () => { try { localStorage.setItem(STORE, JSON.stringify(saved)); } catch (e) {} };
 
 const $ = s => document.querySelector(s);
@@ -212,6 +213,7 @@ function renderFaixa() {
         <div class="row"><span class="small">${esc(p.marca)} · ${esc(p.tam)}</span><b>${brl(p.preco)}</b></div>
         ${p.precoDe ? `<div class="small">promoção · de ${brl(p.precoDe)}</div>` : ''}
         <label class="chk"><input type="checkbox" data-off="${esc(p.id)}" ${saved.off[p.id] ? '' : 'checked'}> incluir no story</label>
+        <label class="chk small"><input type="checkbox" data-semrec="${esc(p.id)}" ${saved.semRec[p.id] ? 'checked' : ''}> usar foto inteira (sem recorte)</label>
       </div>`).join('') || '<p class="note">Nenhum produto em estoque nesta faixa.</p>'}
     </div>
     <h2>Kits sugeridos</h2>
@@ -240,8 +242,9 @@ function renderFaixa() {
       <span class="small" id="kinfo" style="width:100%"></span>
     </div>
     <h2>Prévia dos stories</h2>
-    <p class="note">Ordem de postagem: capa, produtos avulsos, kits.</p>
-    <div class="prev" id="prev"><p class="note">Clique em “Gerar prévias da faixa”.</p></div>`;
+    <p class="note">Ordem de postagem: capa, produtos avulsos, kits. Os stories ficam salvos — só são refeitos quando você tocar em “Gerar prévias da faixa”.</p>
+    <div class="prev" id="prev"><p class="note">Carregando stories salvos…</p></div>`;
+  carregarSalvas(f);
 }
 
 /* ---------- Desenho ---------- */
@@ -307,7 +310,7 @@ async function base(ctx, f) {
 /* ---------- Recorte de fundo (IA no navegador, guardado no Supabase) ---------- */
 const recortes = {};
 let bgLib = null;
-const nomeRecorte = p => 'recortes/' + decodeURIComponent(p.foto.split('/').pop().split('?')[0]).replace(/\.[a-z0-9]+$/i, '') + '.png';
+const nomeRecorte = p => 'recortes/v2/' + decodeURIComponent(p.foto.split('/').pop().split('?')[0]).replace(/\.[a-z0-9]+$/i, '') + '.png';
 async function carregaLib() {
   if (bgLib) return bgLib;
   status('Carregando a ferramenta de recorte (só na primeira vez, pode levar 1 minuto)…');
@@ -315,23 +318,80 @@ async function carregaLib() {
   catch (e) { bgLib = await import('https://esm.sh/@imgly/background-removal@1.4.5'); }
   return bgLib;
 }
-async function limpaECorta(blob) {
+/* Junta duas máscaras: a da IA (endurecida, sem "fantasmas") e uma por cor,
+   que marca como fundo só o branco/cinza claro ligado às bordas da foto. */
+async function limpaECorta(blob, fotoUrl) {
   const im = await createImageBitmap(blob);
-  const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
-  const x = c.getContext('2d'); x.drawImage(im, 0, 0);
-  const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
-  let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
-  for (let y = 0; y < c.height; y++) for (let xx = 0; xx < c.width; xx++) {
-    const i = (y * c.width + xx) * 4 + 3;
-    if (a[i] < 28) a[i] = 0; else { if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const Wd = im.width, Hd = im.height, N = Wd * Hd;
+  const c = document.createElement('canvas'); c.width = Wd; c.height = Hd;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(await loadImg(fotoUrl, true), 0, 0, Wd, Hd);
+  const orig = x.getImageData(0, 0, Wd, Hd).data;
+  x.clearRect(0, 0, Wd, Hd); x.drawImage(im, 0, 0);
+  const d = x.getImageData(0, 0, Wd, Hd), px = d.data;
+  // cor do fundo = mediana da borda
+  const bord = [];
+  for (let i = 0; i < Wd; i += 3) bord.push(i, (Hd - 1) * Wd + i);
+  for (let j = 0; j < Hd; j += 3) bord.push(j * Wd, j * Wd + Wd - 1);
+  const med = k => { const v = bord.map(p => orig[p * 4 + k]).sort((a, b) => a - b); return v[v.length >> 1]; };
+  const bg = [med(0), med(1), med(2)];
+  const claro = bg[0] + bg[1] + bg[2] > 540;
+  const fundo = new Uint8Array(N);
+  if (claro) {
+    const T = 34 * 34;
+    const perto = p => { const r = orig[p * 4] - bg[0], g = orig[p * 4 + 1] - bg[1], b = orig[p * 4 + 2] - bg[2]; return r * r + g * g + b * b < T; };
+    const fila = new Int32Array(N); let h = 0, t = 0;
+    for (const p of bord) if (!fundo[p] && perto(p)) { fundo[p] = 1; fila[t++] = p; }
+    for (let i = 0; i < Wd; i++) for (const p of [i, (Hd - 1) * Wd + i]) if (!fundo[p] && perto(p)) { fundo[p] = 1; fila[t++] = p; }
+    while (h < t) {
+      const p = fila[h++], xx = p % Wd;
+      const viz = [xx > 0 ? p - 1 : -1, xx < Wd - 1 ? p + 1 : -1, p - Wd, p + Wd];
+      for (const q of viz) if (q >= 0 && q < N && !fundo[q] && perto(q)) { fundo[q] = 1; fila[t++] = q; }
+    }
+    // descarta pontinhos soltos (manchas e sombras pequenas)
+    const vis = new Uint8Array(N), comp = new Int32Array(N), min = N * 0.004;
+    for (let s0 = 0; s0 < N; s0++) {
+      if (fundo[s0] || vis[s0]) continue;
+      let h2 = 0, t2 = 0; comp[t2++] = s0; vis[s0] = 1;
+      while (h2 < t2) {
+        const p = comp[h2++], xx = p % Wd;
+        const viz = [xx > 0 ? p - 1 : -1, xx < Wd - 1 ? p + 1 : -1, p - Wd, p + Wd];
+        for (const q of viz) if (q >= 0 && q < N && !fundo[q] && !vis[q]) { vis[q] = 1; comp[t2++] = q; }
+      }
+      if (t2 < min) for (let k = 0; k < t2; k++) fundo[comp[k]] = 2;
+    }
   }
+  const m = document.createElement('canvas'); m.width = Wd; m.height = Hd;
+  const mx = m.getContext('2d'); const md = mx.createImageData(Wd, Hd), ma = md.data;
+  for (let p = 0; p < N; p++) {
+    let a = px[p * 4 + 3];
+    a = a < 40 ? 0 : a >= 150 ? 255 : Math.round((a - 40) / 110 * 255);
+    if (claro && fundo[p] === 0) {
+      const r = orig[p * 4], g = orig[p * 4 + 1], bl = orig[p * 4 + 2];
+      const sombra = a < 40 && Math.max(r, g, bl) - Math.min(r, g, bl) < 18 && (r + g + bl) / 3 > 190;
+      if (!sombra) a = 255;
+    }
+    ma[p * 4 + 3] = a;
+  }
+  mx.putImageData(md, 0, 0);
+  // suaviza a borda do recorte
+  const ms = document.createElement('canvas'); ms.width = Wd; ms.height = Hd;
+  const msx = ms.getContext('2d'); msx.filter = 'blur(0.8px)'; msx.drawImage(m, 0, 0);
+  // aplica a máscara na foto original
+  const out = document.createElement('canvas'); out.width = Wd; out.height = Hd;
+  const ox = out.getContext('2d', { willReadFrequently: true });
+  ox.drawImage(await loadImg(fotoUrl, true), 0, 0, Wd, Hd);
+  ox.globalCompositeOperation = 'destination-in'; ox.drawImage(ms, 0, 0); ox.globalCompositeOperation = 'source-over';
+  const od = ox.getImageData(0, 0, Wd, Hd).data;
+  let x0 = Wd, y0 = Hd, x1 = -1, y1 = -1;
+  for (let y = 0; y < Hd; y++) for (let xx = 0; xx < Wd; xx++) if (od[(y * Wd + xx) * 4 + 3] > 20) { if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   if (x1 < 0) throw new Error('recorte vazio');
-  x.putImageData(d, 0, 0);
   const o = document.createElement('canvas'); o.width = x1 - x0 + 1; o.height = y1 - y0 + 1;
-  o.getContext('2d').drawImage(c, x0, y0, o.width, o.height, 0, 0, o.width, o.height);
+  o.getContext('2d').drawImage(out, x0, y0, o.width, o.height, 0, 0, o.width, o.height);
   return toBlob(o, 'image/png');
 }
 async function recorte(p, gerarSeFaltar = true) {
+  if (saved.semRec[p.id]) return null;
   if (p.id in recortes) return recortes[p.id];
   const nome = nomeRecorte(p);
   try { recortes[p.id] = await loadImg(SB + '/storage/v1/object/public/produtos/' + nome.split('/').map(encodeURIComponent).join('/'), true); return recortes[p.id]; } catch (e) { delete imgCache[SB + '/storage/v1/object/public/produtos/' + nome.split('/').map(encodeURIComponent).join('/')]; }
@@ -339,7 +399,7 @@ async function recorte(p, gerarSeFaltar = true) {
   try {
     const lib = await carregaLib();
     const bruto = await lib.removeBackground(p.foto, { model: 'medium', output: { format: 'image/png' } });
-    const png = await limpaECorta(bruto);
+    const png = await limpaECorta(bruto, p.foto);
     fetch(SB + '/storage/v1/object/produtos/' + nome.split('/').map(encodeURIComponent).join('/'), {
       method: 'POST', headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'x-upsert': 'true', 'Content-Type': 'image/png' }, body: png
     }).catch(() => {});
@@ -453,35 +513,90 @@ async function renderStory(s, f) {
   return c;
 }
 let geradas = [];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const PASTA = f => `stories/natal/R${f}`;
+const caminho = p => p.split('/').map(encodeURIComponent).join('/');
+const pubUrl = p => SB + '/storage/v1/object/public/produtos/' + caminho(p);
+async function enviar(p, body, type) {
+  const r = await fetch(SB + '/storage/v1/object/produtos/' + caminho(p), {
+    method: 'POST', body,
+    headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'x-upsert': 'true', 'Content-Type': type, 'cache-control': 'max-age=0' }
+  });
+  if (!r.ok) throw new Error('não consegui salvar online (' + r.status + ')');
+}
+async function lerLista(f) {
+  try { const r = await fetch(pubUrl(PASTA(f) + '/lista.json') + '?t=' + Date.now(), { cache: 'no-store' }); return r.ok ? await r.json() : null; }
+  catch (e) { return null; }
+}
 const podeCompartilhar = f => { try { return !!(navigator.canShare && navigator.canShare({ files: f })); } catch (e) { return false; } };
 function salvarArquivo(file) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name;
-  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 8000);
 }
-async function compartilhar(files) {
-  if (podeCompartilhar(files)) {
-    try { await navigator.share({ files }); } catch (e) { if (e.name !== 'AbortError') status('Não deu para compartilhar: ' + e.message); }
-  } else files.forEach(salvarArquivo);
+async function arquivoDe(i) {
+  const g = geradas[i];
+  if (!g.file) { const bl = await (await fetch(g.url)).blob(); g.file = new File([bl], slug(g.nome) + '.jpg', { type: 'image/jpeg' }); }
+  return g.file;
+}
+async function postar(i) {
+  const f = geradas[i].file || await arquivoDe(i);
+  if (podeCompartilhar([f])) {
+    try { await navigator.share({ files: [f] }); } catch (e) { if (e.name !== 'AbortError') { status('O compartilhar não abriu — baixei a imagem.'); salvarArquivo(f); } }
+  } else salvarArquivo(f);
+}
+async function baixarTodas() {
+  for (let i = 0; i < geradas.length; i++) {
+    status(`Baixando ${i + 1} de ${geradas.length}… (se o Chrome perguntar, toque em “Permitir” vários downloads)`);
+    salvarArquivo(await arquivoDe(i)); await sleep(700);
+  }
+  status(`${geradas.length} imagens baixadas — estão na pasta Downloads / galeria`);
+}
+function mostrarPrevias(itens, info) {
+  geradas = itens;
+  const box = $('#prev');
+  if (!itens.length) { box.innerHTML = '<p class="note">Nenhum story nesta faixa.</p>'; return; }
+  box.innerHTML = `<div class="todas"><button class="pri" data-baixar="all">⬇ Baixar todas (${itens.length})</button><span class="small">${esc(info)}</span></div>` +
+    itens.map((g, i) => `<figure><img src="${esc(g.url)}" alt="" loading="lazy"><figcaption>${esc(g.nome)}</figcaption>
+      <div class="btns"><button data-insta="${i}">Postar</button><button data-baixar="${i}">⬇ Baixar</button></div></figure>`).join('');
+}
+async function preCarregar(lista) { for (let i = 0; i < lista.length; i++) { if (geradas !== lista) return; try { await arquivoDe(i); } catch (e) {} } }
+function quando(iso) { const d = new Date(iso); return d.toLocaleDateString('pt-BR') + ' às ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); }
+async function carregarSalvas(f) {
+  const lista = await lerLista(f);
+  if (faixaAtual !== f) return;
+  if (!lista || !lista.itens) { $('#prev').innerHTML = '<p class="note">Ainda não há stories gerados nesta faixa — toque em “Gerar prévias da faixa”.</p>'; return; }
+  mostrarPrevias(lista.itens.map(x => ({ nome: x.nome, url: pubUrl(PASTA(f) + '/' + x.arquivo) })), `Gerados em ${quando(lista.geradoEm)}. Se mudou algo, toque em “Gerar prévias da faixa” para refazer.`);
+  preCarregar(geradas);
 }
 async function gerarPrevias() {
   const f = faixaAtual; await fontsReady();
-  const box = $('#prev'); box.innerHTML = '';
-  geradas.forEach(g => URL.revokeObjectURL(g.url)); geradas = [];
   const list = storiesDaFaixa(f);
   await prepararRecortes(produtosDe(list));
+  const itens = [];
   for (let i = 0; i < list.length; i++) {
     status(`Desenhando ${i + 1} de ${list.length}…`);
     const c = await renderStory(list[i], f);
-    const file = new File([await toBlob(c, 'image/jpeg')], list[i].nome + '.jpg', { type: 'image/jpeg' });
+    const file = new File([await toBlob(c, 'image/jpeg')], slug(list[i].nome) + '.jpg', { type: 'image/jpeg' });
     c.width = c.height = 0;
-    const url = URL.createObjectURL(file); geradas.push({ file, url });
-    const fig = document.createElement('figure');
-    fig.innerHTML = `<img src="${url}" alt=""><figcaption></figcaption><button data-share="${geradas.length - 1}">Compartilhar / salvar</button>`;
-    fig.querySelector('figcaption').textContent = list[i].nome;
-    box.appendChild(fig);
+    itens.push({ nome: list[i].nome, file, url: URL.createObjectURL(file) });
   }
-  if (geradas.length) box.insertAdjacentHTML('afterbegin', `<div class="todas"><button class="pri" data-share="all">Salvar todas (${geradas.length}) no celular</button><span class="small">No celular, “Compartilhar” abre o menu do aparelho: escolha Instagram › Stories, ou “Salvar imagem”.</span></div>`);
-  status(`${list.length} stories prontos na faixa até R$${f}`);
+  mostrarPrevias(itens, 'Salvando online…');
+  try {
+    const stamp = Date.now(), arqs = [];
+    for (let i = 0; i < itens.length; i++) {
+      status(`Salvando online ${i + 1} de ${itens.length}…`);
+      const nomeArq = `${stamp}-${String(i + 1).padStart(2, '0')}.jpg`;
+      await enviar(PASTA(f) + '/' + nomeArq, itens[i].file, 'image/jpeg');
+      arqs.push({ nome: itens[i].nome, arquivo: nomeArq });
+    }
+    const agora = new Date().toISOString();
+    await enviar(PASTA(f) + '/lista.json', JSON.stringify({ geradoEm: agora, itens: arqs }), 'application/json');
+    $('#prev .todas .small').textContent = `Gerados em ${quando(agora)} e salvos — abrem prontos em qualquer aparelho.`;
+    status(`${itens.length} stories prontos e salvos (até R$${f})`);
+  } catch (e) {
+    $('#prev .todas .small').textContent = 'Não consegui salvar online, mas você pode baixar agora.';
+    status(`${itens.length} stories prontos (não salvos online: ${e.message})`);
+  }
 }
 const toBlob = (c, type = 'image/png') => new Promise((res, rej) => { try { c.toBlob(b => b ? res(b) : rej(new Error('blob')), type, 0.95); } catch (e) { rej(e); } });
 async function baixarZip(faixas) {
@@ -519,7 +634,8 @@ document.addEventListener('click', e => {
   else if (t.id === 'zipTudo') baixarZip(FAIXAS).catch(erro);
   else if (t.id === 'reload') init();
   else if (t.id === 'prepTudo') prepararRecortes(produtos).then(() => status('Fotos recortadas — pode gerar as prévias')).catch(erro);
-  else if (t.dataset.share) { const s = t.dataset.share; compartilhar(s === 'all' ? geradas.map(g => g.file) : [geradas[+s].file]); }
+  else if (t.dataset.insta) postar(+t.dataset.insta).catch(erro);
+  else if (t.dataset.baixar) (t.dataset.baixar === 'all' ? baixarTodas() : arquivoDe(+t.dataset.baixar).then(salvarArquivo)).catch(erro);
   else if (t.id === 'addKit') {
     const ids = ['#k1', '#k2', '#k3'].map(s => $(s).value).filter(Boolean);
     const uniq = [...new Set(ids)];
@@ -542,6 +658,7 @@ document.addEventListener('change', e => {
   const t = e.target, d = t.dataset;
   if (d.nome) { const v = t.value.trim(); if (v && v !== byId[d.nome].nomeAuto) saved.nomes[d.nome] = v; else delete saved.nomes[d.nome]; persist(); }
   else if (d.off) { if (t.checked) delete saved.off[d.off]; else saved.off[d.off] = 1; persist(); t.closest('.item').classList.toggle('off', !t.checked); }
+  else if (d.semrec) { if (t.checked) saved.semRec[d.semrec] = 1; else delete saved.semRec[d.semrec]; persist(); }
   else if (d.koff) { if (t.checked) delete saved.kitsOff[d.koff]; else saved.kitsOff[d.koff] = 1; persist(); t.closest('.item').classList.toggle('off', !t.checked); }
   else if (d.ktit) { saved.kits[d.ktit] = { ...(saved.kits[d.ktit] || {}), titulo: t.value.trim() }; persist(); }
   else if (d.kpre) {
