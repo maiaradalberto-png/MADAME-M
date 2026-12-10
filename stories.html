@@ -310,7 +310,7 @@ async function base(ctx, f) {
 /* ---------- Recorte de fundo (IA no navegador, guardado no Supabase) ---------- */
 const recortes = {};
 let bgLib = null;
-const nomeRecorte = p => 'recortes/v2/' + decodeURIComponent(p.foto.split('/').pop().split('?')[0]).replace(/\.[a-z0-9]+$/i, '') + '.png';
+const nomeRecorte = p => 'recortes/v3/' + decodeURIComponent(p.foto.split('/').pop().split('?')[0]).replace(/\.[a-z0-9]+$/i, '') + '.png';
 async function carregaLib() {
   if (bgLib) return bgLib;
   status('Carregando a ferramenta de recorte (só na primeira vez, pode levar 1 minuto)…');
@@ -338,15 +338,32 @@ async function limpaECorta(blob, fotoUrl) {
   const claro = bg[0] + bg[1] + bg[2] > 540;
   const fundo = new Uint8Array(N);
   if (claro) {
-    const T = 34 * 34;
+    const T = 34 * 34, PASSO = 4;
     const perto = p => { const r = orig[p * 4] - bg[0], g = orig[p * 4 + 1] - bg[1], b = orig[p * 4 + 2] - bg[2]; return r * r + g * g + b * b < T; };
+    const L = new Float32Array(N); for (let p = 0; p < N; p++) L[p] = (orig[p * 4] + orig[p * 4 + 1] + orig[p * 4 + 2]) / 3;
+    // o fundo só "se espalha" para o vizinho se a cor mudar muito pouco: para em contornos sutis (borda de caixa branca)
+    const liso = (p, q) => Math.abs(L[q] - L[p]) <= PASSO;
     const fila = new Int32Array(N); let h = 0, t = 0;
     for (const p of bord) if (!fundo[p] && perto(p)) { fundo[p] = 1; fila[t++] = p; }
     for (let i = 0; i < Wd; i++) for (const p of [i, (Hd - 1) * Wd + i]) if (!fundo[p] && perto(p)) { fundo[p] = 1; fila[t++] = p; }
     while (h < t) {
       const p = fila[h++], xx = p % Wd;
       const viz = [xx > 0 ? p - 1 : -1, xx < Wd - 1 ? p + 1 : -1, p - Wd, p + Wd];
-      for (const q of viz) if (q >= 0 && q < N && !fundo[q] && perto(q)) { fundo[q] = 1; fila[t++] = q; }
+      for (const q of viz) if (q >= 0 && q < N && !fundo[q] && perto(q) && liso(p, q)) { fundo[q] = 1; fila[t++] = q; }
+    }
+    // bolsões pequenos de fundo que o espalhamento não alcançou (ruído da foto) também são fundo
+    {
+      const vis = new Uint8Array(N), comp = new Int32Array(N), lim = N * 0.015;
+      for (let s0 = 0; s0 < N; s0++) {
+        if (fundo[s0] || vis[s0] || !perto(s0) || px[s0 * 4 + 3] >= 40) continue;
+        let h2 = 0, t2 = 0; comp[t2++] = s0; vis[s0] = 1;
+        while (h2 < t2) {
+          const p = comp[h2++], xx = p % Wd;
+          const viz = [xx > 0 ? p - 1 : -1, xx < Wd - 1 ? p + 1 : -1, p - Wd, p + Wd];
+          for (const q of viz) if (q >= 0 && q < N && !fundo[q] && !vis[q] && perto(q) && px[q * 4 + 3] < 40) { vis[q] = 1; comp[t2++] = q; }
+        }
+        if (t2 < lim) for (let k = 0; k < t2; k++) fundo[comp[k]] = 1;
+      }
     }
     // descarta pontinhos soltos (manchas e sombras pequenas)
     const vis = new Uint8Array(N), comp = new Int32Array(N), min = N * 0.004;
