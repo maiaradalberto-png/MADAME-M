@@ -8,6 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700&family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Great+Vibes&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
 :root{--bg:#0b0705;--card:#17100a;--line:#3a2a18;--gold:#b27d3f;--goldl:#ecc88c;--champ:#f4e1c3;--mut:#a8916f}
 *{box-sizing:border-box;min-width:0}
@@ -54,9 +55,24 @@ label.chk{display:flex;gap:6px;align-items:center;font-size:16px;cursor:pointer}
   .builder select{max-width:100%;width:100%}
 }.prev figcaption{font-size:14px;color:var(--mut);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .warn{background:#2a1a0c;border:1px solid var(--gold);border-radius:8px;padding:10px 14px;color:var(--champ)}
+#login{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:20px}
+#login[hidden]{display:none}
+#login form{background:var(--card);border:1px solid var(--gold);border-radius:12px;padding:26px;width:100%;max-width:380px;display:flex;flex-direction:column;gap:12px}
+#login input{width:100%;font:500 17px "Cormorant Garamond",serif;background:#0f0a06;color:var(--champ);border:1px solid var(--line);border-radius:6px;padding:10px}
+#loginErro{color:#ff9d8a;margin:0}
 </style>
 </head>
 <body>
+<div id="login" hidden>
+  <form id="loginForm">
+    <h1>Madame M</h1>
+    <p class="note" style="margin:0">Use o mesmo e-mail e senha do sistema.</p>
+    <label>E-mail<input id="loginEmail" type="email" autocomplete="username" required></label>
+    <label>Senha<input id="loginSenha" type="password" autocomplete="current-password" required></label>
+    <button class="pri" id="loginBtn" type="submit">Entrar</button>
+    <p id="loginErro" role="alert" hidden></p>
+  </form>
+</div>
 <header>
   <h1>Stories de Natal · Madame M</h1>
   <p>Lê o seu estoque, separa por faixa de preço, sugere kits e gera os stories prontos para postar.</p>
@@ -112,9 +128,31 @@ function norm(d) {
 }
 const nomeDe = p => saved.nomes[p.id] || p.nomeAuto;
 
+/* ---------- Login (o mesmo do sistema Madame M) ---------- */
+let sbAuth = null;
+const mostrarLogin = () => { $('#login').hidden = false; status('Entre para carregar o estoque'); };
+async function auth() {
+  if (!window.supabase) throw new Error('sem internet para conectar. Recarregue a página.');
+  sbAuth ||= window.supabase.createClient(SB, KEY);
+  const { data, error } = await sbAuth.auth.getSession();
+  if (data && data.session) return { apikey: KEY, Authorization: 'Bearer ' + data.session.access_token };
+  if (!error || error.name !== 'AuthRetryableFetchError') mostrarLogin();
+  throw new Error(error ? 'sem conexão com o servidor. Tente de novo.' : 'entre com seu e-mail e senha.');
+}
+$('#loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = $('#loginBtn'), er = $('#loginErro'); er.hidden = true; b.disabled = true;
+  try {
+    const { error } = await sbAuth.auth.signInWithPassword({ email: $('#loginEmail').value.trim(), password: $('#loginSenha').value });
+    if (error) throw error;
+    $('#loginSenha').value = ''; $('#login').hidden = true; init();
+  } catch (x) { er.textContent = /invalid login/i.test(x.message || '') ? 'E-mail ou senha incorretos.' : 'Não foi possível entrar: ' + (x.message || 'tente novamente.'); er.hidden = false; }
+  finally { b.disabled = false; }
+});
+
 async function carregar() {
   status('Carregando estoque…');
-  const r = await fetch(SB + '/rest/v1/mm_produtos?select=data', { headers: { apikey: KEY, Authorization: 'Bearer ' + KEY } });
+  const r = await fetch(SB + '/rest/v1/mm_produtos?select=data', { headers: await auth() });
   if (!r.ok) throw new Error('Supabase respondeu ' + r.status);
   const rows = await r.json();
   produtos = rows.map(x => norm(x.data || {})).filter(p => p.qtd > 0 && p.preco > 0 && p.foto);
@@ -418,7 +456,7 @@ async function recorte(p, gerarSeFaltar = true) {
     const bruto = await lib.removeBackground(p.foto, { model: 'medium', output: { format: 'image/png' } });
     const png = await limpaECorta(bruto, p.foto);
     fetch(SB + '/storage/v1/object/produtos/' + nome.split('/').map(encodeURIComponent).join('/'), {
-      method: 'POST', headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'x-upsert': 'true', 'Content-Type': 'image/png' }, body: png
+      method: 'POST', headers: { ...(await auth()), 'x-upsert': 'true', 'Content-Type': 'image/png' }, body: png
     }).catch(() => {});
     recortes[p.id] = await loadImg(URL.createObjectURL(png));
   } catch (e) { console.warn('recorte falhou', p.nomeOrig, e); recortes[p.id] = null; }
@@ -537,7 +575,7 @@ const pubUrl = p => SB + '/storage/v1/object/public/produtos/' + caminho(p);
 async function enviar(p, body, type) {
   const r = await fetch(SB + '/storage/v1/object/produtos/' + caminho(p), {
     method: 'POST', body,
-    headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'x-upsert': 'true', 'Content-Type': type, 'cache-control': 'max-age=0' }
+    headers: { ...(await auth()), 'x-upsert': 'true', 'Content-Type': type, 'cache-control': 'max-age=0' }
   });
   if (!r.ok) throw new Error('não consegui salvar online (' + r.status + ')');
 }
@@ -687,7 +725,7 @@ document.addEventListener('change', e => {
   }
 });
 async function init() {
-  try { await carregar(); montarKits(); renderFaixa(); } catch (e) { erro(e); }
+  try { await carregar(); montarKits(); renderFaixa(); } catch (e) { if ($('#login').hidden) erro(e); }
 }
 init();
 }

@@ -580,6 +580,10 @@
   .paused-row:hover td { opacity:1; }
 
   /* ── SETUP SCREEN ── */
+  #login-screen {
+    position:fixed; inset:0; z-index:5000; overflow:auto; display:flex; align-items:center; justify-content:center;
+    background: var(--black); padding: 24px;
+  }
   #setup-screen {
     min-height: 100vh; display:flex; align-items:center; justify-content:center;
     background: var(--black); padding: 24px;
@@ -669,7 +673,21 @@
   </div>
 </div>
 
-<div id="app-root">
+<!-- LOGIN -->
+<div id="login-screen" style="display:none">
+  <form class="setup-box" style="max-width:400px" onsubmit="entrarMM(event)">
+    <div style="text-align:center;margin-bottom:24px">
+      <span class="brand" style="font-size:30px">Madame <em>M</em></span>
+      <div class="tagline" style="margin-top:6px">Sistema Premium · Perfumaria</div>
+    </div>
+    <div class="form-group"><label for="login-email">E-mail</label><input id="login-email" type="email" autocomplete="username" required></div>
+    <div class="form-group"><label for="login-senha">Senha</label><input id="login-senha" type="password" autocomplete="current-password" required></div>
+    <button type="submit" class="btn btn-gold" style="width:100%" id="login-btn">Entrar</button>
+    <div id="login-erro" role="alert" style="display:none;font-size:12px;margin-top:10px;color:#FF8A80"></div>
+  </form>
+</div>
+
+<div id="app-root" style="display:none">
 <button id="menu-toggle" onclick="toggleSidebar()">☰</button>
 <div id="sidebar-overlay" onclick="closeSidebar()"></div>
 <div id="app">
@@ -715,6 +733,7 @@
     <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
       <button class="btn btn-ghost" style="font-size:10.5px;padding:6px" onclick="manualSyncMM()">⟳ Sincronizar agora</button>
       <button class="btn btn-ghost" style="font-size:10.5px;padding:6px" onclick="disconnectCloudMM()">☁ Ativar nuvem / Reconfigurar</button>
+      <button class="btn btn-ghost" style="font-size:10.5px;padding:6px" onclick="sairMM()">🔒 Sair</button>
     </div>
   </div>
 </nav>
@@ -2859,6 +2878,49 @@ async function manualSyncMM(){
   else toast('Erro ao sincronizar','error');
 }
 
+// Sem login o banco devolve listas vazias; nunca trocar os dados por elas
+async function exigirLoginMM(){
+  const { data } = await sbClientMM.auth.getSession();
+  if(!data || !data.session) throw new Error('Sem login ativo');
+}
+
+function mostrarLoginMM(){
+  document.getElementById('login-screen').style.display='flex';
+  document.getElementById('app-root').style.display='none';
+}
+let _mmTimerSync = null;
+function liberarAppMM(){
+  document.getElementById('login-screen').style.display='none';
+  document.getElementById('app-root').style.display='block';
+}
+function iniciarSyncMM(){
+  setMmSyncStatus('syncing');
+  cloudLoadAll().then(ok=>{ if(ok) refreshCurrentPage(); });
+  if(_mmTimerSync) clearInterval(_mmTimerSync);
+  _mmTimerSync = setInterval(()=>{ cloudLoadAll().then(ok=>{ if(ok) refreshCurrentPage(); }); }, 60000);
+}
+async function entrarMM(ev){
+  ev.preventDefault();
+  const btn=document.getElementById('login-btn'), erro=document.getElementById('login-erro'), senha=document.getElementById('login-senha');
+  erro.style.display='none'; btn.disabled=true; btn.textContent='Entrando...';
+  try {
+    if(!sbClientMM) throw new Error('Sem conexão com a internet. Tente de novo.');
+    const { error } = await sbClientMM.auth.signInWithPassword({ email:document.getElementById('login-email').value.trim(), password:senha.value });
+    if(error) throw error;
+    senha.value='';
+    liberarAppMM(); refreshCurrentPage(); iniciarSyncMM();
+  } catch(e){
+    erro.textContent = /invalid login/i.test(e.message||'') ? 'E-mail ou senha incorretos.' : 'Não foi possível entrar: '+(e.message||'tente novamente.');
+    erro.style.display='block';
+  } finally { btn.disabled=false; btn.textContent='Entrar'; }
+}
+async function sairMM(){
+  if(mmSyncTimeout || mmSavingCount>0){ toast('Aguarde: ainda estou enviando alterações para a nuvem.','info'); return; }
+  if(!confirm('Sair do sistema neste aparelho?')) return;
+  await sbClientMM.auth.signOut({ scope:'local' });
+  mostrarLoginMM();
+}
+
 async function cloudLoadAll(){
   if(localStorage.getItem(MM_LOCAL_ONLY_KEY)){
     MM_KEYS.forEach(k=>{
@@ -2874,6 +2936,7 @@ async function cloudLoadAll(){
   const genInicio = mmLocalGen;
   setMmSyncStatus('syncing');
   try {
+    await exigirLoginMM();
     const novo = {};
     for(const [key, table] of Object.entries(MM_TABLES)){
       const { data, error } = await sbClientMM.from(table).select('*');
@@ -2905,6 +2968,7 @@ async function cloudSaveCollection(key){
   setMmSyncStatus('syncing');
   mmSavingCount++;
   try {
+    await exigirLoginMM();
     if(MM_TABLES[key]){
       const table = MM_TABLES[key];
       const items = STATE[key];
@@ -7203,7 +7267,9 @@ MM_KEYS.forEach(k=>{
   if(bak) try{ STATE[k]=JSON.parse(bak); }catch(e){}
 });
 document.getElementById('setup-screen').style.display='none';
-document.getElementById('app-root').style.display='block';
+// Já entrou neste aparelho: abre na hora (também sem internet). Senão, pede login.
+const MM_SESSAO_KEY = 'sb-jhucmbbqccqdofugnyso-auth-token';
+if(localStorage.getItem(MM_SESSAO_KEY)) liberarAppMM(); else mostrarLoginMM();
 initAppUI();
 
 // Conectar Supabase em background depois que tudo carregar
@@ -7218,9 +7284,12 @@ function conectarSupabase() {
     sbClientMM = window.supabase.createClient(URL, KEY);
     localStorage.setItem(MM_SB_CREDS_KEY, JSON.stringify({url:URL,key:KEY}));
     localStorage.removeItem(MM_LOCAL_ONLY_KEY);
-    setMmSyncStatus('syncing');
-    cloudLoadAll().then(ok=>{ if(ok) refreshCurrentPage(); });
-    setInterval(()=>{ cloudLoadAll().then(ok=>{ if(ok) refreshCurrentPage(); }); }, 60000);
+    sbClientMM.auth.onAuthStateChange(ev=>{ if(ev==='SIGNED_OUT') mostrarLoginMM(); });
+    sbClientMM.auth.getSession().then(({data,error})=>{
+      if(data && data.session){ liberarAppMM(); iniciarSyncMM(); }
+      else if((error && error.name==='AuthRetryableFetchError') || !navigator.onLine){ iniciarSyncMM(); }
+      else mostrarLoginMM();
+    });
   } catch(e) {
     console.error('Supabase error:', e);
     setMmSyncStatus('error');
@@ -7231,7 +7300,7 @@ setTimeout(conectarSupabase, 500);
 // Ao voltar para o app (celular desbloqueado, troca de aba/app), busca os dados mais recentes da nuvem
 let _mmUltimaAtualizacaoVisivel = 0;
 function atualizarAoVoltarMM(){
-  if(document.visibilityState!=='visible' || !sbClientMM) return;
+  if(document.visibilityState!=='visible' || !sbClientMM || document.getElementById('app-root').style.display==='none') return;
   if(Date.now()-_mmUltimaAtualizacaoVisivel < 5000) return;
   _mmUltimaAtualizacaoVisivel = Date.now();
   cloudLoadAll().then(ok=>{ if(ok) refreshCurrentPage(); });
